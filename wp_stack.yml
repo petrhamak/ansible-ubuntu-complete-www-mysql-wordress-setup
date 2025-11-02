@@ -1,0 +1,356 @@
+---
+- name: Full LAMP (Apache + MariaDB + PHP-FPM) + WordPress on Ubuntu 24.04
+  hosts: all
+  become: yes
+  gather_facts: yes
+
+  vars:
+    domain: "hetzner.petrhamak.cz"
+    server_admin: "hostmaster@petrhamak.cz"
+    docroot: "/var/www/{{ domain }}/public"
+    logs_dir: "/var/www/{{ domain }}/logs"
+
+    wp_db_name: "wordpress"
+    wp_db_user: "wp_user"
+    wp_db_password: "{{ lookup('password', playbook_dir + '/.wp_dbpass length=24 chars=ascii_letters+digits') }}"
+
+    letsencrypt_email: "hostmaster@petrhamak.cz"
+
+    preferred_php_version: "8.4"
+
+    php_memory_limit: "256M"
+    php_upload_max_filesize: "128M"
+    php_post_max_size: "128M"
+    php_max_execution_time: "120"
+    php_timezone: "Europe/Prague"
+
+    opcache_settings:
+      - { key: "opcache.enable", value: "1" }
+      - { key: "opcache.enable_cli", value: "0" }
+      - { key: "opcache.memory_consumption", value: "256" }
+      - { key: "opcache.interned_strings_buffer", value: "16" }
+      - { key: "opcache.max_accelerated_files", value: "50000" }
+      - { key: "opcache.validate_timestamps", value: "1" }
+      - { key: "opcache.revalidate_freq", value: "60" }
+      - { key: "opcache.save_comments", value: "1" }
+      - { key: "opcache.fast_shutdown", value: "1" }
+
+    fpm_pm: "dynamic"
+    fpm_max_children: "20"
+    fpm_start_servers: "4"
+    fpm_min_spare_servers: "2"
+    fpm_max_spare_servers: "10"
+    fpm_max_requests: "500"
+
+  pre_tasks:
+    - name: Ověř, že běží Ubuntu 24.04 (Noble)
+      assert:
+        that:
+          - ansible_facts['os_family'] == "Debian"
+          - ansible_facts['distribution'] == "Ubuntu"
+          - ansible_facts['distribution_version'] is match('24\\.04.*')
+        fail_msg: "Tento playbook je cílený na Ubuntu 24.04 LTS (Noble)."
+
+    - name: apt update (cache)
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+  tasks:
+    - name: Základní nástroje
+      apt:
+        name:
+          - curl
+          - unzip
+          - tar
+          - git
+          - ca-certificates
+          - software-properties-common
+        state: present
+
+    - name: Nainstaluj Apache + moduly
+      apt:
+        name:
+          - apache2
+          - apache2-utils
+          - libapache2-mod-fcgid
+        state: present
+
+    # --- Apache moduly: idempotentně bez 'warn' ---
+    - name: Deaktivuj mpm_prefork (pokud je)
+      command: a2dismod mpm_prefork
+      register: prefork_disable
+      failed_when: prefork_disable.rc not in [0,1]
+      changed_when: "'already' not in prefork_disable.stdout"
+      notify: Reload Apache
+
+    - name: Aktivuj požadované moduly (event, proxy_fcgi, setenvif, rewrite, headers, ssl, http2)
+      command: "a2enmod {{ item }}"
+      args:
+        creates: "/etc/apache2/mods-enabled/{{ item }}.load"
+      loop:
+        - mpm_event
+        - proxy_fcgi
+        - setenvif
+        - rewrite
+        - headers
+        - ssl
+        - http2
+      notify: Reload Apache
+
+    - name: Inicializuj faktickou PHP verzi na preferovanou
+      set_fact:
+        php_version: "{{ preferred_php_version }}"
+
+    - block:
+        - name: Přidej PPA ondrej/php (pro PHP {{ preferred_php_version }})
+          apt_repository:
+            repo: "ppa:ondrej/php"
+            state: present
+            filename: "ondrej-php"
+
+        - name: Instalace PHP {{ php_version }} + rozšíření
+          apt:
+            name:
+              - "php{{ php_version }}-fpm"
+              - "php{{ php_version }}-mysql"
+              - "php{{ php_version }}-curl"
+              - "php{{ php_version }}-gd"
+              - "php{{ php_version }}-mbstring"
+              - "php{{ php_version }}-xml"
+              - "php{{ php_version }}-zip"
+              - "php{{ php_version }}-intl"
+              - "php{{ php_version }}-imagick"
+              - "php{{ php_version }}-opcache"
+            state: present
+          notify: Restart PHP-FPM
+      rescue:
+        - name: Fallback – použij výchozí PHP 8.3 z Ubuntu
+          set_fact:
+            php_version: "8.3"
+
+        - name: Instalace PHP {{ php_version }} + rozšíření (stock repo)
+          apt:
+            name:
+              - "php{{ php_version }}-fpm"
+              - "php{{ php_version }}-mysql"
+              - "php{{ php_version }}-curl"
+              - "php{{ php_version }}-gd"
+              - "php{{ php_version }}-mbstring"
+              - "php{{ php_version }}-xml"
+              - "php{{ php_version }}-zip"
+              - "php{{ php_version }}-intl"
+              - "php{{ php_version }}-imagick"
+              - "php{{ php_version }}-opcache"
+            state: present
+          notify: Restart PHP-FPM
+
+    - name: Ujisti se, že PHP-FPM běží a startuje po bootu
+      service:
+        name: "php{{ php_version }}-fpm"
+        state: started
+        enabled: yes
+
+    - name: Vytvoř custom ini pro PHP-FPM (upload/post limits, timezone, OPcache)
+      copy:
+        dest: "/etc/php/{{ php_version }}/fpm/conf.d/99-custom.ini"
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          [PHP]
+          memory_limit = {{ php_memory_limit }}
+          upload_max_filesize = {{ php_upload_max_filesize }}
+          post_max_size = {{ php_post_max_size }}
+          max_execution_time = {{ php_max_execution_time }}
+          date.timezone = {{ php_timezone }}
+
+          [opcache]
+          {% for item in opcache_settings %}
+          {{ item.key }} = {{ item.value }}
+          {% endfor %}
+      notify: Restart PHP-FPM
+
+    - name: Tuning PHP-FPM pool www.conf
+      lineinfile:
+        path: "/etc/php/{{ php_version }}/fpm/pool.d/www.conf"
+        regexp: "{{ item.regex }}"
+        line: "{{ item.line }}"
+        backrefs: yes
+      loop:
+        - { regex: '^;?\s*pm\s*=\s*.*',                 line: 'pm = {{ fpm_pm }}' }
+        - { regex: '^;?\s*pm\.max_children\s*=.*',      line: 'pm.max_children = {{ fpm_max_children }}' }
+        - { regex: '^;?\s*pm\.start_servers\s*=.*',     line: 'pm.start_servers = {{ fpm_start_servers }}' }
+        - { regex: '^;?\s*pm\.min_spare_servers\s*=.*', line: 'pm.min_spare_servers = {{ fpm_min_spare_servers }}' }
+        - { regex: '^;?\s*pm\.max_spare_servers\s*=.*', line: 'pm.max_spare_servers = {{ fpm_max_spare_servers }}' }
+        - { regex: '^;?\s*pm\.max_requests\s*=.*',      line: 'pm.max_requests = {{ fpm_max_requests }}' }
+      notify: Restart PHP-FPM
+
+    - name: Nainstaluj MariaDB server + PyMySQL pro Ansible moduly
+      apt:
+        name:
+          - mariadb-server
+          - python3-pymysql
+        state: present
+
+    - name: Ujisti se, že MariaDB běží a startuje po bootu
+      service:
+        name: mariadb
+        state: started
+        enabled: yes
+
+    - name: Vytvoř DB pro WordPress
+      community.mysql.mysql_db:
+        name: "{{ wp_db_name }}"
+        state: present
+        login_unix_socket: /run/mysqld/mysqld.sock
+
+    - name: Vytvoř DB uživatele s právy
+      community.mysql.mysql_user:
+        name: "{{ wp_db_user }}"
+        password: "{{ wp_db_password }}"
+        host: "localhost"
+        priv: "{{ wp_db_name }}.*:ALL"
+        state: present
+        login_unix_socket: /run/mysqld/mysqld.sock
+
+    - name: Vytvoř adresáře pro web
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: www-data
+        group: www-data
+        mode: '0755'
+      loop:
+        - "{{ docroot }}"
+        - "{{ logs_dir }}"
+
+    - name: Stáhni a rozbal nejnovější WordPress
+      unarchive:
+        src: "https://wordpress.org/latest.tar.gz"
+        dest: "{{ docroot }}"
+        remote_src: yes
+        extra_opts: [--strip-components=1]
+      register: wp_unarchived
+
+    - name: Získat WP salts
+      uri:
+        url: "https://api.wordpress.org/secret-key/1.1/salt/"
+        return_content: yes
+      register: wp_salts
+
+    - name: Zjisti, zda existuje wp-config.php
+      stat:
+        path: "{{ docroot }}/wp-config.php"
+      register: wp_config_stat
+
+    - name: Vygeneruj wp-config.php (jen pokud neexistuje)
+      copy:
+        dest: "{{ docroot }}/wp-config.php"
+        owner: www-data
+        group: www-data
+        mode: '0640'
+        content: |
+          <?php
+          define( 'DB_NAME', '{{ wp_db_name }}' );
+          define( 'DB_USER', '{{ wp_db_user }}' );
+          define( 'DB_PASSWORD', '{{ wp_db_password }}' );
+          define( 'DB_HOST', 'localhost' );
+          define( 'DB_CHARSET', 'utf8mb4' );
+          define( 'DB_COLLATE', '' );
+
+          {{ wp_salts.content | default('') }}
+
+          $table_prefix = 'wp_';
+
+          define( 'WP_DEBUG', false );
+          define( 'DISALLOW_FILE_EDIT', true );
+          define( 'FS_METHOD', 'direct' );
+          if ( !defined('ABSPATH') ) define( 'ABSPATH', __DIR__ . '/' );
+          require_once ABSPATH . 'wp-settings.php';
+      when: not wp_config_stat.stat.exists
+
+    - name: Nastav přístupová práva (adresáře 755, soubory 644)
+      shell: |
+        find {{ docroot }} -type d -exec chmod 755 {} \;
+        find {{ docroot }} -type f -exec chmod 644 {} \;
+        chown -R www-data:www-data {{ docroot }}
+
+    - name: Vhost pro {{ domain }} (HTTP→HTTPS redirect) - port 80
+      copy:
+        dest: "/etc/apache2/sites-available/{{ domain }}.conf"
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          <VirtualHost *:80>
+            ServerName {{ domain }}
+            ServerAlias www.{{ domain }}
+            ServerAdmin {{ server_admin }}
+            DocumentRoot {{ docroot }}
+            ErrorLog  {{ logs_dir }}/error.log
+            CustomLog {{ logs_dir }}/access.log combined
+
+            <Directory {{ docroot }}>
+              AllowOverride All
+              Require all granted
+            </Directory>
+
+            <FilesMatch \.php$>
+              SetHandler "proxy:unix:/run/php/php{{ php_version }}-fpm.sock|fcgi://localhost/"
+            </FilesMatch>
+          </VirtualHost>
+      notify: Reload Apache
+
+    - name: Aktivuj vhost (idempotentně)
+      command: "a2ensite {{ domain }}.conf"
+      args:
+        creates: "/etc/apache2/sites-enabled/{{ domain }}.conf"
+      notify: Reload Apache
+
+    - name: Nainstaluj certbot + Apache plugin
+      apt:
+        name:
+          - certbot
+          - python3-certbot-apache
+        state: present
+
+    - name: Získej/obnov certifikát pro {{ domain }} (non-interactive)
+      shell: >
+        certbot --apache
+        -d {{ domain }} -d www.{{ domain }}
+        --agree-tos -m {{ letsencrypt_email }}
+        --non-interactive --redirect
+      args:
+        creates: "/etc/letsencrypt/live/{{ domain }}/fullchain.pem"
+      register: certbot_result
+      changed_when: "'Congratulations' in certbot_result.stdout or 'no renewals were attempted' not in certbot_result.stdout"
+
+    - name: Zapni HTTP/2 na globální úrovni
+      lineinfile:
+        path: /etc/apache2/apache2.conf
+        regexp: '^#?\s*Protocols\s+'
+        line: 'Protocols h2 http/1.1'
+        insertafter: EOF
+      notify: Reload Apache
+
+    - name: Finální re-ověření služeb
+      service:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+      loop:
+        - "php{{ php_version }}-fpm"
+        - "apache2"
+        - "mariadb"
+
+  handlers:
+    - name: Restart PHP-FPM
+      service:
+        name: "php{{ php_version }}-fpm"
+        state: restarted
+
+    - name: Reload Apache
+      service:
+        name: apache2
+        state: reloaded
